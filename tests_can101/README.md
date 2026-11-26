@@ -1,0 +1,42 @@
+# Kiểm thử bản CAN 101
+
+Từ thư mục cha có `code_master_101`, `code_slave_101`, `tests_can101`:
+
+```powershell
+python tests_can101/run_tests.py
+```
+
+Cần Python và GCC trong PATH. Không cần phần cứng; test liên kết trực tiếp các module C thật. Mã kiểm thử không được Arduino build vì nằm ngoài hai thư mục sketch.
+
+Master test góc tự tạo profile, dùng đúng slave CAN101:
+
+```powershell
+python tests_can101/run_angle_master_tests.py
+```
+
+Liên kết `Master_CAN_Angle_Test/test_master.c` với `protocol.c` và `slave_state.c` thật: kiểm tra toàn chu kỳ 28 tư thế, giới hạn servo gốc/J2=J1, nội suy, CRC/session, STOP giữ góc/START mới, slave tự chạy từ MOVE hợp lệ, mất status/MOVE, đổi session, lỗi PWM/CAN, packet kẹt quá hạn và tràn sequence/millis. Không giả lập vị trí vật lý của servo hoặc đo ACK/nguồn/bus thật.
+
+Regression khởi tạo CAN với source thư viện **autowp-mcp2515 1.3.1 thật** (cần g++):
+
+```powershell
+python tests_can101/run_can_io_test.py --library 'G:\arduino ide\thu_vien_ide\libraries\autowp-mcp2515'
+```
+
+Đổi đường dẫn theo nơi cài thư viện. Test mô hình SPI/thanh ghi liên kết `mcp2515.cpp` thật: tái hiện `setNormalOneShotMode()` trả FAIL; wrapper mới khởi tạo thành công và xác nhận OSM/normal/125 kbit/s, gửi STOP đúng buffer, không ghi đè buffer bận, abort chỉ hủy MOVE, từ chối chip vắng hoặc OSM không ghi được. Test này chưa xác nhận transceiver/bus/ACK vật lý. Nếu đổi phiên bản thư viện, cần đối chiếu lại test tái hiện lỗi 1.3.1.
+
+Bổ sung 24/11/2026: kiểm tra chẩn đoán stage OK/RESET/NORMAL/ONE_SHOT, dữ liệu SPI toàn FF/00, CNF và lỗi truyền 0x15/TEC128. Đọc diagnostic không làm mất TXREQ của frame STOP đang chờ.
+
+Web smoke dùng Node.js, Chrome cài tại đường dẫn mặc định và Playwright:
+
+```powershell
+npm.cmd install --prefix .build/webtest playwright@1.56.1
+node tests_can101/web_smoke.cjs
+```
+
+WebSocket được giả lập ở đầu trình duyệt để xác nhận DOM/trạng thái/nút thao tác; không kiểm tra stack Wi-Fi/WebSocket trên ESP32 hay bus vật lý. Ảnh desktop/mobile được xuất `.build/webtest/` để xem bố cục. Không đưa `.build` vào Git.
+
+Bản 23/11/2026 bỏ nút ARM: test auto-start kiểm tra heartbeat đơn lẻ không bật PWM; cần MOVE đầy đủ/đúng CRC/giới hạn, đúng phiên, heartbeat mới và hardware_ok. Profile mới thử khớp ±10°, kẹp ±5°.
+
+## Bổ sung 25/11/2026
+
+run_tests.py kiểm tra sàn 40 ms, kẹp từng 1°, không chạy bù, newest-target, startup_gate một lần/boot và STOP hủy auto. run_angle_master_tests.py thêm tích hợp tự bắt đầu sau 3 giây, HOME 3 giây và STOP không tự mở lại. web_smoke.cjs kiểm tra thêm nhãn chờ tự khởi động và giữ HOME.

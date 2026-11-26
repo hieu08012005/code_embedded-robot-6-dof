@@ -1,0 +1,141 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <EEPROM.h>
+#include <avr/wdt.h>
+#include <Adafruit_PWMServoDriver.h>
+#include "can_io.h"
+#include "slave_state.h"
+#include "slave_config.h"
+
+#define CAN_CS 10
+RobotCAN canbus(CAN_CS);
+Adafruit_PWMServoDriver pwm(0x40);
+slave_state_t state;
+assembly_t assembly;
+bool canOK=false,pwmOK=false;
+uint32_t statusAt=0,telemetryAt=0,canDiagnosticAt=0;
+uint8_t telemetryPhase=0,telemetrySequence=0,lastMoveSequence=0;
+int16_t telemetryPose[8];
+const int16_t zeroAngle[8]={83,100,100,83,82,82,82,84};
+const int8_t direction[8]={1,-1,1,1,1,1,1,1};
+const int16_t minimum[8]={3,60,40,40,9,5,8,8};
+const int16_t maximum[8]={200,130,130,150,173,160,171,171};
+
+void printHexByte(uint8_t value){if(value<16)Serial.print('0');Serial.print(value,HEX);}
+void printCanDiagnostic(){
+    RobotCAN::Diagnostic d=canbus.diagnostic();
+    Serial.print(F("[CAN DIAG] stage="));
+    switch(d.stage){
+    case RobotCAN::INIT_RESET:Serial.print(F("RESET"));break;
+    case RobotCAN::INIT_BITRATE:Serial.print(F("BITRATE"));break;
+    case RobotCAN::INIT_NORMAL:Serial.print(F("NORMAL"));break;
+    case RobotCAN::INIT_ONE_SHOT:Serial.print(F("ONE_SHOT"));break;
+    case RobotCAN::INIT_OK:Serial.print(F("OK"));break;
+    default:Serial.print(F("NOT_STARTED"));break;
+    }
+    Serial.print(F(" libError="));Serial.println(d.libraryError);
+    Serial.print(F("[MCP] CTRL=0x"));printHexByte(d.control);
+    Serial.print(F(" STAT=0x"));printHexByte(d.status);
+    Serial.print(F(" CNF1/2/3="));printHexByte(d.cnf1);Serial.print('/');
+    printHexByte(d.cnf2);Serial.print('/');printHexByte(d.cnf3);Serial.println();
+    Serial.print(F("[MCP] EFLG=0x"));printHexByte(d.errorFlags);
+    Serial.print(F(" TEC="));Serial.print(d.txErrors);Serial.print(F(" REC="));Serial.println(d.rxErrors);
+    if(d.control==0xFF && d.status==0xFF && d.cnf1==0xFF && d.cnf2==0xFF && d.cnf3==0xFF)
+        Serial.println(F("[HINT] SPI reads FF: check VCC5V/GND/CS10/SI11/SO12/SCK13/module"));
+    else if(d.control==0 && d.status==0 && d.cnf1==0 && d.cnf2==0 && d.cnf3==0)
+        Serial.println(F("[HINT] SPI reads 00: check power, MISO/SO D12, CS and reset wiring"));
+    else if(d.stage==RobotCAN::INIT_NORMAL)
+        Serial.println(F("[HINT] NORMAL failed: inspect STAT/CTRL, oscillator and RXCAN/bus state"));
+    canDiagnosticAt=millis();
+}
+
+bool stopContactOK(){
+#if USE_PHYSICAL_STOP
+    return digitalRead(STOP_PIN)==LOW;
+#else
+    return true;
+#endif
+}
+
+bool writeJoint(uint8_t i){
+    int angle=constrain(zeroAngle[i]+direction[i]*state.current[i],minimum[i],maximum[i]);
+    angle=constrain(angle,0,180);
+    uint16_t pulse=(uint16_t)map(angle,0,180,150,460);
+    return pwm.setPWM(i,0,pulse)==0;
+}
+void saveLock(){EEPROM.put(0,state.token);assembly_reset(&assembly);canbus.abortMotion();}
+void stopRobot(uint8_t why){
+    if(slave_lock(&state,why))saveLock();
+    state.heartbeat_seen=false; // A STOP received while already locked also revokes readiness.
+    assembly_reset(&assembly);
+}
+void setup(){
+    MCUSR=0;wdt_disable();
+    digitalWrite(PWM_OE,HIGH);pinMode(PWM_OE,OUTPUT);
+#if USE_PHYSICAL_STOP
+    pinMode(STOP_PIN,INPUT_PULLUP);
+#endif
+    Serial.begin(115200);
+    uint16_t token;EEPROM.get(0,token);token++;EEPROM.put(0,token);
+    slave_init(&state,token);assembly_reset(&assembly);
+    Wire.begin();Wire.setClock(400000);Wire.setWireTimeout(3000,true);
+    pwmOK=pwm.begin();
+    if(pwmOK){pwm.setOscillatorFrequency(27000000);pwm.setPWMFreq(50);
+        for(uint8_t i=0;i<8;i++)if(!writeJoint(i))pwmOK=false;
+    }
+    SPI.begin();canOK=canbus.begin();
+    Serial.print(F("[CAN] init="));Serial.println(canOK?F("OK"):F("FAILED"));
+    if(!canOK)printCanDiagnostic();
+    else Serial.println(F("[CAN DIAG] stage=OK"));
+    // HOME is loaded; PWM stays disabled until a valid CAN pose is accepted.
+    Serial.println(F("SLAVE101 CAN125K/8MHz AUTO-CAN. No ARM button. Fresh HB + valid MOVE enables motion."));
+    Serial.print(F("[STOP INPUT] D3 enabled="));Serial.println(USE_PHYSICAL_STOP);
+    wdt_enable(WDTO_1S);
+}
+void loop(){
+    uint32_t now=millis();
+    if(!canOK && (uint32_t)(now-canDiagnosticAt)>=2000U)printCanDiagnostic();
+    if(!stopContactOK())stopRobot(LOCK_STOP);
+    if(!pwmOK){digitalWrite(PWM_OE,HIGH);stopRobot(LOCK_PWM);}
+    uint8_t errors=canOK?canbus.errors():0xff;
+    if(errors){stopRobot(LOCK_CAN);if(canOK)canbus.clearOverflow();}
+    if(slave_watchdog(&state,now))saveLock();
+    // Drain a bounded batch before stepping motors. STOP always latches.
+    can_frame f;
+    for(uint8_t k=0;canOK && k<12 && canbus.receive(f);k++){
+        if(f.can_id & (CAN_EFF_FLAG|CAN_RTR_FLAG|CAN_ERR_FLAG))continue;
+        if(f.can_id==CAN_STOP && f.can_dlc==2 && f.data[0]==0xE5 && f.data[1]==0x7A)stopRobot(LOCK_STOP);
+        else if(f.can_id==CAN_HEARTBEAT && f.can_dlc==4 && f.data[0]==PROTOCOL_VERSION)
+            slave_heartbeat(&state,(uint16_t)f.data[1]|((uint16_t)f.data[2]<<8),f.data[3],now);
+        else if(f.can_id==CAN_MOVE){
+            pose_t p;int result=assembly_feed(&assembly,f.data,f.can_dlc,state.token,now,&p);
+            if(result<0)stopRobot(LOCK_CAN);
+            else if(result==1){
+                bool wasArmed=state.armed;
+                if(slave_accept_pose(&state,&p,pwmOK && canOK && !errors && stopContactOK(),now)){
+                    lastMoveSequence=assembly.sequence;
+                    if(!wasArmed){digitalWrite(PWM_OE,LOW);Serial.println(F("[RUN] Valid CAN pose accepted; PWM enabled"));}
+                }
+            }
+        }
+    }
+    uint8_t changes=slave_step(&state,now);
+    for(uint8_t i=0;i<8;i++)if(changes&(1U<<i)){
+        if(!writeJoint(i)){pwmOK=false;digitalWrite(PWM_OE,HIGH);stopRobot(LOCK_PWM);break;}
+    }
+    if(canOK && (uint32_t)(now-statusAt)>=100){
+        uint8_t d[8]={PROTOCOL_VERSION,(uint8_t)state.token,(uint8_t)(state.token>>8),
+            (uint8_t)state.armed,state.reason,lastMoveSequence,errors,(uint8_t)pwmOK};
+        if(canbus.send(CAN_STATUS,d,8))statusAt=now;
+    }else if(canOK && (uint32_t)(now-telemetryAt)>=20){
+        uint8_t d[8]={};d[0]=telemetrySequence;d[1]=telemetryPhase;
+        if(telemetryPhase==0)memcpy(telemetryPose,state.current,sizeof(telemetryPose));
+        uint8_t start=telemetryPhase*4;
+        for(uint8_t i=0;i<4;i++)d[2+i]=(uint8_t)(int8_t)telemetryPose[start+i];
+        d[6]=(uint8_t)state.token;d[7]=(uint8_t)(state.token>>8);
+        if(canbus.send(telemetryPhase?CAN_ANGLES_B:CAN_ANGLES_A,d,8)){
+            telemetryAt=now;telemetryPhase^=1;if(!telemetryPhase)telemetrySequence++;
+        }
+    }
+    wdt_reset();
+}
